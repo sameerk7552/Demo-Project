@@ -1,158 +1,222 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype,
-    Env, Symbol, Vec, Address
+    contract, contractimpl, contracttype, Address, Env,
 };
-
-#[contract]
-pub struct VotingContract;
 
 #[contracttype]
 #[derive(Clone)]
-pub struct Poll {
-    pub question: Symbol,
-    pub options: Vec<Symbol>,
+pub struct Deposit {
+    pub depositor: Address,
+    pub counterparty: Address,
+    pub amount: i128,
+    pub status: Status,
+    pub depositor_approved: bool,
+    pub counterparty_approved: bool,
     pub deadline: u64,
+    pub arbiter: Option<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    Funded,
+    Completed,
+    Refunded,
 }
 
 #[contracttype]
 pub enum DataKey {
-    Poll(u64),
-    Vote(u64, Address),        // (poll_id, voter)
-    VoteCount(u64, Symbol),   // (poll_id, option)
-    PollCount,
+    Deposit(u64),
+    DepositCount,
 }
 
+#[contract]
+pub struct SecurityDepositContract;
+
 #[contractimpl]
-impl VotingContract {
+impl SecurityDepositContract {
 
-    // 🗳️ Create a new poll (permissionless)
-    pub fn create_poll(
+    // 📌 Create deposit
+    pub fn create_deposit(
         env: Env,
-        question: Symbol,
-        options: Vec<Symbol>,
+        depositor: Address,
+        counterparty: Address,
+        amount: i128,
         deadline: u64,
+        arbiter: Option<Address>,
     ) -> u64 {
+        depositor.require_auth();
 
-        // Get current poll count
-        let mut poll_count: u64 = env
+        if amount <= 0 {
+            panic!("Invalid amount");
+        }
+
+        let mut count: u64 = env
             .storage()
-            .instance()
-            .get(&DataKey::PollCount)
-            .unwrap_or(0);
-
-        poll_count += 1;
-
-        let poll = Poll {
-            question,
-            options,
-            deadline,
-        };
-
-        // Store poll
-        env.storage()
-            .instance()
-            .set(&DataKey::Poll(poll_count), &poll);
-
-        // Update poll count
-        env.storage()
-            .instance()
-            .set(&DataKey::PollCount, &poll_count);
-
-        poll_count
-    }
-
-    // 🗳️ Vote on a poll (permissionless)
-    pub fn vote(
-        env: Env,
-        poll_id: u64,
-        voter: Address,
-        option: Symbol,
-    ) {
-
-        // Require authentication
-        voter.require_auth();
-
-        // Fetch poll
-        let poll: Poll = env
-            .storage()
-            .instance()
-            .get(&DataKey::Poll(poll_id))
-            .expect("Poll does not exist");
-
-        // Check deadline
-        let current_time = env.ledger().timestamp();
-        if current_time > poll.deadline {
-            panic!("Voting has ended");
-        }
-
-        // Prevent double voting
-        let vote_key = DataKey::Vote(poll_id, voter.clone());
-        if env.storage().instance().has(&vote_key) {
-            panic!("Already voted");
-        }
-
-        // Validate option exists
-        let mut valid = false;
-        for opt in poll.options.iter() {
-            if opt == option {
-                valid = true;
-                break;
-            }
-        }
-
-        if !valid {
-            panic!("Invalid option");
-        }
-
-        // Store vote
-        env.storage()
-            .instance()
-            .set(&vote_key, &option);
-
-        // Increment vote count
-        let count_key = DataKey::VoteCount(poll_id, option.clone());
-
-        let mut count: u32 = env
-            .storage()
-            .instance()
-            .get(&count_key)
+            .persistent()
+            .get(&DataKey::DepositCount)
             .unwrap_or(0);
 
         count += 1;
 
+        let deposit = Deposit {
+            depositor: depositor.clone(),
+            counterparty,
+            amount,
+            status: Status::Pending,
+            depositor_approved: false,
+            counterparty_approved: false,
+            deadline,
+            arbiter,
+        };
+
         env.storage()
-            .instance()
-            .set(&count_key, &count);
+            .persistent()
+            .set(&DataKey::Deposit(count), &deposit);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::DepositCount, &count);
+
+        count
     }
 
-    // 📊 Get vote count for an option
-    pub fn get_vote_count(
-        env: Env,
-        poll_id: u64,
-        option: Symbol,
-    ) -> u32 {
+    // 💰 Fund
+    pub fn fund(env: Env, depositor: Address, deposit_id: u64) {
+        depositor.require_auth();
+
+        let mut deposit: Deposit = Self::get_deposit(&env, deposit_id);
+
+        if depositor != deposit.depositor {
+            panic!("Only depositor");
+        }
+
+        if deposit.status != Status::Pending {
+            panic!("Invalid state");
+        }
+
+        deposit.status = Status::Funded;
 
         env.storage()
-            .instance()
-            .get(&DataKey::VoteCount(poll_id, option))
+            .persistent()
+            .set(&DataKey::Deposit(deposit_id), &deposit);
+    }
+
+    // ✅ Approve
+    pub fn approve(env: Env, caller: Address, deposit_id: u64) {
+        caller.require_auth();
+
+        let mut deposit: Deposit = Self::get_deposit(&env, deposit_id);
+
+        if deposit.status != Status::Funded {
+            panic!("Not funded");
+        }
+
+        if caller == deposit.depositor {
+            deposit.depositor_approved = true;
+        } else if caller == deposit.counterparty {
+            deposit.counterparty_approved = true;
+        } else {
+            panic!("Not participant");
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Deposit(deposit_id), &deposit);
+    }
+
+    // 🚀 Release
+    pub fn release(env: Env, deposit_id: u64) {
+        let mut deposit: Deposit = Self::get_deposit(&env, deposit_id);
+
+        if deposit.status != Status::Funded {
+            panic!("Invalid state");
+        }
+
+        if !(deposit.depositor_approved && deposit.counterparty_approved) {
+            panic!("Approvals missing");
+        }
+
+        deposit.status = Status::Completed;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Deposit(deposit_id), &deposit);
+    }
+
+    // ⏳ Refund
+    pub fn refund(env: Env, depositor: Address, deposit_id: u64) {
+        depositor.require_auth();
+
+        let mut deposit: Deposit = Self::get_deposit(&env, deposit_id);
+
+        if deposit.status != Status::Funded {
+            panic!("Invalid state");
+        }
+
+        if depositor != deposit.depositor {
+            panic!("Only depositor");
+        }
+
+        let now = env.ledger().timestamp();
+
+        if now < deposit.deadline {
+            panic!("Too early");
+        }
+
+        deposit.status = Status::Refunded;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Deposit(deposit_id), &deposit);
+    }
+
+    // ⚖️ Resolve (optional arbiter)
+    pub fn resolve_dispute(env: Env, arbiter: Address, deposit_id: u64, winner: Address) {
+        arbiter.require_auth();
+
+        let mut deposit: Deposit = Self::get_deposit(&env, deposit_id);
+
+        match &deposit.arbiter {
+            Some(a) if *a == arbiter => {}
+            _ => panic!("Unauthorized"),
+        }
+
+        if deposit.status != Status::Funded {
+            panic!("Invalid state");
+        }
+
+        if winner != deposit.depositor && winner != deposit.counterparty {
+            panic!("Invalid winner");
+        }
+
+        deposit.status = Status::Completed;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Deposit(deposit_id), &deposit);
+    }
+
+    // 🔍 Get
+    pub fn get(env: Env, deposit_id: u64) -> Deposit {
+        Self::get_deposit(&env, deposit_id)
+    }
+
+    // 🔢 Count
+    pub fn count(env: Env) -> u64 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DepositCount)
             .unwrap_or(0)
     }
 
-    // 📄 Get poll details
-    pub fn get_poll(env: Env, poll_id: u64) -> Poll {
+    // 🔧 Helper
+    fn get_deposit(env: &Env, deposit_id: u64) -> Deposit {
         env.storage()
-            .instance()
-            .get(&DataKey::Poll(poll_id))
-            .expect("Poll not found")
-    }
-
-    // 🔢 Get total number of polls
-    pub fn get_poll_count(env: Env) -> u64 {
-        env.storage()
-            .instance()
-            .get(&DataKey::PollCount)
-            .unwrap_or(0)
+            .persistent()
+            .get(&DataKey::Deposit(deposit_id))
+            .unwrap_or_else(|| panic!("Not found"))
     }
 }
